@@ -233,3 +233,95 @@ async function sensexFivePage() {
     form.onchange=show; show();
   } catch(err) { if(form.isConnected) form.textContent='Unable to load the SENSEX report. '+err.message; }
 }
+
+function showOvernightStudy(root, archive) {
+  const first = '2021-11-28', last = '2026-11-27';
+  const day = iso => iso.split('-').reverse().join('-');
+  const number = x => x.toLocaleString('en-IN', {maximumFractionDigits: 2});
+  const money = x => x == null ? '—' : (x < 0 ? '−₹' : '₹') + number(Math.abs(x));
+  const rules = [...new Set(archive.models.map(model => model.rule))];
+  const options = list => list.map(v => '<option>'+v+'</option>').join('');
+  const tableOf = (titles, rows) => '<div class="scroll"><table><thead><tr>'+titles.map(x => '<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+rows.map(row => '<tr>'+row.map(x => '<td>'+x+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';
+  const panels = {
+    'ATM call sale':'Sell the nearest 100-point ATM call.',
+    'ATM put sale':'Sell the nearest 100-point ATM put.',
+    'Trend OTM sale':'At or above the mean of the previous five session closes, sell a 0.5% OTM put. Otherwise sell a 0.5% OTM call.',
+    'OTM short strangle':'Sell a 0.5% OTM call and put. Monitor each stop separately. A complete day requires both fills.',
+    'Expiry eve ATM call':'Sell the nearest ATM call only when the next session is expiry.',
+    'Expiry eve ATM put':'Sell the nearest ATM put only when the next session is expiry.',
+    'Expiry eve OTM strangle':'Sell both 0.5% OTM wings only when the next session is expiry. A complete day requires both fills.'
+  };
+  root.innerHTML = '<section class="panel"><div class="fields"><label>Strategy<select data-rule>'+options(rules)+'</select></label><label>Stop · premium points<select data-stop>'+options([35,45])+'</select></label><label>From<input data-from type="date" min="'+first+'" max="'+last+'" value="'+first+'"></label><label>Through<input data-to type="date" min="'+first+'" max="'+last+'" value="'+last+'"></label></div></section><div data-results aria-live="polite"></div>';
+  const get = key => root.querySelector('[data-'+key+']'), results = get('results');
+  get('rule').value = 'ATM call sale'; get('stop').value = '45';
+  function statistics(rows) {
+    let net=0, peak=0, dd=0, wins=0, priced=0;
+    for (const [,status,value] of rows) if (status==='Priced') {
+      net+=value; peak=Math.max(peak,net); dd=Math.max(dd,peak-net); wins+=value>0; priced++;
+    }
+    return {net:priced?net:null, dd:priced?dd:null, wins, priced};
+  }
+  function refresh() {
+    const from=get('from').value, to=get('to').value;
+    if (!from || !to || from<first || to>last || from>to) {results.textContent='Choose valid entry dates within the study.'; return;}
+    const matches = item => item[0]>=from && item[0]<=to;
+    const model=archive.models.find(m=>m.rule===get('rule').value && m.sl===Number(get('stop').value));
+    const rows=model.days.filter(matches), trades=model.trades.filter(matches), complete=trades.filter(t=>t[18]), stats=statistics(rows);
+    const missing=rows.filter(d=>d[2]==null && !['Special session outside the specified hours','No next session inside window','No signal: next session is not expiry'].includes(d[1])).length;
+    const tiles=[['Net P&L',money(stats.net)],['Priced sessions',stats.priced+' / '+rows.length],['Missing prices or history',missing],['Win rate',stats.priced?number(100*stats.wins/stats.priced)+'%':'—'],['Maximum drawdown',money(stats.dd)],['Trade charges',money(complete.length*120)]];
+    const years=[];
+    for(let y=2021;y<=2025;y++) {
+      const lo=y+'-11-28',hi=(y+1)+'-11-27', part=rows.filter(d=>lo<=d[0] && d[0]<=hi);
+      if(!part.length) continue;
+      const s=statistics(part); years.push([day(from>lo?from:lo)+' – '+day(to<hi?to:hi),part.length,s.priced,money(s.net)]);
+    }
+    const comparison=archive.models.map(m=>{const s=statistics(m.days.filter(matches));return [m.rule,m.sl,s.priced,money(s.net),money(s.dd)];});
+    const stamps=new Map(model.trades.filter(t=>t[18]).map((t,i)=>[t,i+1]));
+    const sum=k=>complete.reduce((a,t)=>a+t[k],0);
+    function download(suffix, header, records) {
+      const quote=v=>'"'+String(v??'').replace(/"/g,'""')+'"';
+      const rows=[header,...records].map(r=>r.map(quote).join(',')).join('\r\n');
+      const url=URL.createObjectURL(new Blob(['\ufeff',rows],{type:'text/csv;charset=utf-8'}));
+      const a=document.createElement('a');a.href=url;a.download='SENSEX-'+model.rule.replaceAll(' ','-')+'-SL'+model.sl+'-'+suffix+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),1500);
+    }
+    const dash='—';
+    const h='<section class="panel"><h2>'+model.rule+' · '+model.sl+' point SL</h2><p>'+panels[model.rule]+' One historical lot per leg. Select the first listed expiry after entry day using the 15:23 spot close. Sell at 15:24 IST and buy back at the next session’s 09:20 open, subject to the stop. No profit target or re-entry.</p><div class="metrics">'+tiles.map(([k,v])=>'<div><small>'+k+'</small><b>'+v+'</b></div>').join('')+'</div><p>Gross '+money(stats.priced?sum(13):null)+' · Slippage '+money(stats.priced?sum(14):null)+' · ₹120 per completed sell and buyback. An overnight stop fills at the opening premium when the market gaps through it.</p><h3>Running net P&L on priced sessions</h3><div data-curve></div></section>';
+    results.innerHTML=h+'<section class="panel"><h2>Year-by-year result</h2>'+tableOf(['Entry period','Market sessions','Priced','Net P&L'],years)+'<p>Missing prices are excluded. An empty year has no measured return. Profit and drawdown apply to priced sessions only.</p></section><details class="panel"><summary>Compare all 14 tests</summary>'+tableOf(['Short strategy','SL points','Priced','Net P&L','Drawdown'],comparison)+'<p>The default ATM call and 45-point stop led on full-window net. The all-session rule selected on development data alone was Trend OTM sale with a 45-point stop. It lost money in the later test.</p></details><section class="panel"><div class="row"><h2>Trade log</h2><button type="button" data-exporttrades>Download trades CSV</button></div><div data-trades></div></section><details class="panel"><summary>Trading date coverage · '+rows.length+' sessions</summary><button type="button" data-exportdays>Download date audit CSV</button><div data-audit></div></details><p class="hint">Sources · TradeMarkk India Index Options 1m (CC BY-NC 4.0), FYERS expiry calendar, and Upstox candles. Trading dates cross-checked against Upstox SENSEX daily candles. Missing candles while a trade is open invalidate that date. Slippage per unit on each fill is the greater of ₹1 or 0.10% of premium. Prices include time value, underlying movement and volatility changes.</p>';
+    get('exportdays').onclick=()=>download('sessions',['Entry date','Status','Net INR','Partial leg net excluded INR','Twice-slippage net INR'],rows.map(d=>[day(d[0]),...d.slice(1)]));
+    get('exporttrades').onclick=()=>download('trades',archive.fields,trades.map(t=>t.map((v,i)=>[0,1,2,10].includes(i)?day(v):v)));
+    function paginate(el,headers,items,convert) {
+      let page=0;
+      function draw() {
+        const start=page*30;
+        el.innerHTML=items.length?tableOf(headers,items.slice(start,start+30).map(convert))+'<div class="row"><button type="button" data-prev>Previous</button><span>'+(start+1)+'–'+Math.min(start+30,items.length)+' of '+items.length+'</span><button type="button" data-next>Next</button></div>':'<p>No records in this range.</p>';
+        if(!items.length) return;
+        const prev=el.querySelector('[data-prev]'),next=el.querySelector('[data-next]');
+        prev.disabled=page===0;next.disabled=start+30>=items.length;
+        prev.onclick=()=>{page--;draw()};next.onclick=()=>{page++;draw()};
+      }
+      draw();
+    }
+    paginate(get('trades'),['ID','Sold at 15:24','Contract / expiry','Units','Sell premium','Buy premium','Buyback IST','Exit','Net'],trades.slice().reverse(),t=>[stamps.has(t)?'T/'+stamps.get(t):'Partial',day(t[0]),number(t[4])+' '+t[3]+' · '+day(t[2]),t[5],number(t[6]),number(t[8]),day(t[10])+' '+t[11],t[12],t[18]?money(t[16]):dash]);
+    paginate(get('audit'),['Entry date','Coverage','Net'],rows.slice().reverse(),d=>[day(d[0]),d[1],money(d[2])]);
+    const chart=get('curve'), pts=[];let acc=0;
+    for(const [date,status,delta] of rows) if(status==='Priced'){acc+=delta;pts.push([date,delta,acc]);}
+    if(!pts.length){chart.textContent='No priced trading sessions in this range.';return;}
+    const min=Math.min(0,...pts.map(p=>p[2])),max=Math.max(0,...pts.map(p=>p[2])), W=900,H=170,left=15,right=885;
+    const x=i=>left+(right-left)*i/Math.max(1,pts.length-1), y=v=>10+(max-v)*140/(max-min||1);
+    chart.innerHTML='<svg viewBox="0 0 900 170" width="100%" style="max-height:220px;touch-action:pan-y" role="img" tabindex="0" aria-label="Running P&L. Use left and right arrows for each priced date."><path d="M15 '+y(0)+' H885" stroke="#718396" stroke-dasharray="3 5"/><polyline points="'+pts.map((p,i)=>x(i).toFixed(2)+','+y(p[2]).toFixed(2)).join(' ')+'" fill="none" stroke="#16c59b" stroke-width="2.5" vector-effect="non-scaling-stroke"/><circle r="4.5" fill="#efb351"/></svg><output></output><small style="display:block">Trading dates with verified premiums, evenly spaced.</small>';
+    let focus=pts.length-1;
+    const svg=chart.querySelector('svg'), dot=chart.querySelector('circle'),out=chart.querySelector('output');
+    function show(i){focus=Math.max(0,Math.min(pts.length-1,i));const p=pts[focus];dot.setAttribute('cx',x(focus));dot.setAttribute('cy',y(p[2]));out.textContent=day(p[0])+' · Trade date net '+money(p[1])+' · Running net '+money(p[2]);}
+    function move(e){const p=svg.createSVGPoint();p.x=e.clientX;p.y=e.clientY;const pos=p.matrixTransform(svg.getScreenCTM().inverse());show(Math.round((pos.x-left)/(right-left)*(pts.length-1)));}
+    svg.onpointermove=move;svg.onpointerdown=move;
+    svg.onkeydown=e=>{if(['ArrowRight','ArrowLeft'].includes(e.key)){e.preventDefault();show(focus+(e.key==='ArrowRight'?1:-1));}};show(focus);
+  }
+  root.querySelectorAll('select,input').forEach(el=>el.onchange=refresh);refresh();
+}
+async function sensexOvernightPage() {
+  const app=$('app');
+  app.innerHTML=heading('Historical Backtest','SENSEX overnight selling','One-lot short premium strategies from the close to the next market opening.','<a href="#historical">All strategies</a>')+'<div id="overnightStudy" aria-live="polite">Loading the verified sessions…</div>';
+  const root=$('overnightStudy');
+  try {const data=await privateArchiveJSON('research/sensex-overnight-903cc21ea25c1a87cf1b.gz');if(root.isConnected)showOvernightStudy(root,data);}
+  catch(err){if(root.isConnected)root.textContent='Unable to load the overnight study. '+err.message;}
+}
